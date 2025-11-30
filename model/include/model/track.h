@@ -61,6 +61,7 @@ public:
   TrackPoint(double lat, double lon, wxString ts = "");
   TrackPoint(double lat, double lon, wxDateTime dt);
   TrackPoint(TrackPoint *orig);
+  TrackPoint(TrackPoint &other);
   ~TrackPoint();
 
   /**
@@ -129,6 +130,9 @@ public:
   void AddPoint(TrackPoint *pNewPoint);
   void AddPointFinalized(TrackPoint *pNewPoint);
   TrackPoint *AddNewPoint(vector2D point, wxDateTime time);
+  void SetEstimatedPointCount(int point_count) {
+    TrackPoints.reserve(point_count);
+  }
 
   void SetListed(bool listed = true) { m_bListed = listed; }
   virtual bool IsRunning() { return false; }
@@ -166,6 +170,8 @@ public:
   wxString GetDateTime(
       const wxString label_for_invalid_date = _("(Unknown Date)")) const;
 
+  std::vector<TrackPoint *> TrackPoints;
+
   wxString m_GUID;
   bool m_bIsInLayer;
   int m_LayerID;
@@ -199,7 +205,6 @@ protected:
   double GetXTE(double fm1Lat, double fm1Lon, double fm2Lat, double fm2Lon,
                 double toLat, double toLon);
 
-  std::vector<TrackPoint *> TrackPoints;
   std::vector<std::vector<SubTrack> > SubTracks;
 
 private:

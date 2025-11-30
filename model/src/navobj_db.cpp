@@ -33,6 +33,7 @@
 #include "model/base_platform.h"
 #include "model/comm_appmsg_bus.h"
 #include "model/navobj_db.h"
+#include "model/navobj_db_util.h"
 #include "model/navutil_base.h"
 #include "model/notification.h"
 #include "model/notification_manager.h"
@@ -579,6 +580,21 @@ NavObj_dB::NavObj_dB() {
       return;
     }
 
+    // Execute the PRAGMA command using sqlite3_exec or sqlite3_prepare_v2/step
+    const char* set_page_size_sql = "PRAGMA page_size = 8192;";
+    int pragma_result =
+        sqlite3_exec(m_db,               // The database handle
+                     set_page_size_sql,  // The SQL statement
+                     NULL,               // Callback function (not needed here)
+                     0,    // First argument to callback (not needed)
+                     NULL  // Error message output (optional)
+        );
+    if (pragma_result != SQLITE_OK) {
+      wxLogMessage("Cannot create set PRAGMA on new navobj.db database file");
+      m_db = nullptr;
+      return;
+    }
+
     // Create initial database tables
     CreateTables(m_db);
 
@@ -598,9 +614,41 @@ NavObj_dB::NavObj_dB() {
   CreateTables(m_db);
   sqlite3_close_v2(m_db);
 
+  //  Migrate navobj_db here, if necessary
   m_open_result = sqlite3_open_v2(db_filename.ToStdString().c_str(), &m_db,
                                   SQLITE_OPEN_READWRITE, NULL);
   sqlite3_exec(m_db, "PRAGMA foreign_keys = ON;", nullptr, nullptr, nullptr);
+  if (dbNeedsMigration(m_db)) {
+    migrateDatabase(m_db);
+  }
+  sqlite3_close_v2(m_db);
+
+  m_open_result = sqlite3_open_v2(db_filename.ToStdString().c_str(), &m_db,
+                                  SQLITE_OPEN_READWRITE, NULL);
+  sqlite3_exec(m_db, "PRAGMA foreign_keys = ON;", nullptr, nullptr, nullptr);
+
+  // Check for fragmentation
+  if (isVacuumNeeded(m_db)) {
+    bool reload = false;
+    int vac_mode = getCurrentAutoVacuumMode(m_db);
+    if (vac_mode >= 0) {
+      if (vac_mode == 2) {  // Incremental vacuum available
+        runIncrementalVacuum(m_db, 1000);
+        reload = true;
+      } else if (vac_mode == 0) {  // auto vacuum disabled
+        runFullVacuum(m_db);
+        reload = true;
+      }
+    }
+
+    if (reload) {
+      sqlite3_close_v2(m_db);
+      m_open_result = sqlite3_open_v2(db_filename.ToStdString().c_str(), &m_db,
+                                      SQLITE_OPEN_READWRITE, NULL);
+      sqlite3_exec(m_db, "PRAGMA foreign_keys = ON;", nullptr, nullptr,
+                   nullptr);
+    }
+  }
 
   // Init class members
   m_importing = false;
@@ -974,7 +1022,7 @@ bool NavObj_dB::AddTrackPoint(Track* track, TrackPoint* point) {
 
 bool NavObj_dB::LoadAllTracks() {
   const char* sql = R"(
-        SELECT guid, name,
+        SELECT id, guid, name,
         description, visibility, start_string, end_string,
         width, style, color,
         created_at
@@ -988,31 +1036,38 @@ bool NavObj_dB::LoadAllTracks() {
   }
 
   while (sqlite3_step(stmt) == SQLITE_ROW) {
+    int trackId = sqlite3_column_int(stmt, 0);
     std::string guid =
-        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-    std::string name =
         reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-    std::string description =
+    std::string name =
         reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-    int visibility = sqlite3_column_int(stmt, 3);
+    std::string description =
+        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+    int visibility = sqlite3_column_int(stmt, 4);
     std::string start_string =
-        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
-    std::string end_string =
         reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5));
-    int width = sqlite3_column_int(stmt, 6);
-    int style = sqlite3_column_int(stmt, 7);
+    std::string end_string =
+        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
+    int width = sqlite3_column_int(stmt, 7);
+    int style = sqlite3_column_int(stmt, 8);
     std::string color =
-        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 8));
-    std::string created =
         reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9));
+    std::string created =
+        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 10));
+
+    int point_count = getTrackPointCount(m_db, trackId);
+    printf("pointCount: %d\n", point_count);
 
     Track* new_trk = NULL;
+    auto values = (TrackPoint*)(std::calloc(point_count, sizeof(TrackPoint*)));
+    // for (int i = 0; i < size; ++i) values[i] = ...;
+    // const std::vector v<T>(values, size);
 
     //  Add the trk_points
     const char* sql = R"(
-        SELECT  latitude, longitude, timestamp, point_order
+        SELECT  latitude, longitude, ts, point_order
         FROM trk_points
-        WHERE track_guid = ?
+        WHERE track_id = ?
         ORDER BY point_order ASC
     )";
 
@@ -1021,7 +1076,7 @@ bool NavObj_dB::LoadAllTracks() {
       return false;
     }
 
-    sqlite3_bind_text(stmtp, 1, guid.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmtp, 1, trackId);
 
     int GPXTrkSeg = 1;
     while (sqlite3_step(stmtp) == SQLITE_ROW) {
@@ -1037,20 +1092,42 @@ bool NavObj_dB::LoadAllTracks() {
         new_trk->m_width = width;
         new_trk->m_style = (wxPenStyle)style;
         new_trk->m_Colour = color;
+        // new_trk->SetEstimatedPointCount(point_count);
+        new_trk->TrackPoints.reserve(point_count);
       }
 
       double latitude = sqlite3_column_double(stmtp, 0);
       double longitude = sqlite3_column_double(stmtp, 1);
-      std::string timestamp =
-          reinterpret_cast<const char*>(sqlite3_column_text(stmtp, 2));
+      //      std::string timestamp =
+      //          reinterpret_cast<const char*>(sqlite3_column_text(stmtp, 2));
+      time_t ts = reinterpret_cast<time_t>(sqlite3_column_text(stmtp, 2));
+      std::tm tm{};
+#if defined(_WIN32)
+      gmtime_s(&tm, &ts);
+#else
+      gmtime_r(&ts, &tm);
+#endif
+      char timestamp[32];
+      std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &tm);
+
       int point_order = sqlite3_column_int(stmtp, 3);
 
       auto point = new TrackPoint(latitude, longitude, timestamp);
 
       point->m_GPXTrkSegNo = GPXTrkSeg;
-      new_trk->AddPoint(point);
+      // new_trk->AddPoint(point);
+      // new_trk->TrackPoints[GPXTrkSeg-1] = point;
+      // new_trk->TrackPoints.data()[GPXTrkSeg-1] = point;
+      // new_trk->TrackPoints.emplace_back(point);
+      values[GPXTrkSeg - 1] = point;
+      GPXTrkSeg++;
     }
     sqlite3_finalize(stmtp);
+
+    // new_trk->TrackPoints.assign(values, point_count);
+    // new_trk->TrackPoints = std::vector <TrackPoint *>(values, point_count);
+    new_trk->TrackPoints =
+        std::vector<TrackPoint*>(values, values + point_count);
 
     if (new_trk) {
       new_trk->SetCurrentTrackSeg(GPXTrkSeg);

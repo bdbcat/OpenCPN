@@ -133,6 +133,12 @@ TrackPoint::TrackPoint(TrackPoint *orig)
   SetCreateTime(orig->GetCreateTime());
 }
 
+// Copy Constructor
+TrackPoint::TrackPoint(TrackPoint &other)
+    : m_lat(other.m_lat), m_lon(other.m_lon), m_GPXTrkSegNo(1) {
+  SetCreateTime(other.GetCreateTime());
+}
+
 TrackPoint::~TrackPoint() {}
 
 wxDateTime TrackPoint::GetCreateTime() {
